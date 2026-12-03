@@ -113,8 +113,8 @@ pub fn gk_weights(
     for h in 0..HEADS {
       let mut shift = 0.0 - f32::infinity();
       for j in 0..GK_COLUMNS {
-        if logits[h][j] > shift {
-          shift = logits[h][j];
+        if logits[h * 1599 + j][0] > shift {
+          shift = logits[h * 1599 + j][0];
         }
       }
       for c in 0..16 {
@@ -130,7 +130,7 @@ pub fn gk_weights(
       }
       for j in 0..MAX_LOCAL {
         if j < window_len {
-          total += device_exp(logits[h][16 * CHUNK + j] - shift);
+          total += device_exp(logits[h * 1599 + 1024 + j][0] - shift);
         }
       }
       let whole = if total < 0.000000000001 { 0.000000000001 } else { total };
@@ -177,14 +177,14 @@ pub fn gk_attend(
         for j in 0..16 * CHUNK {
           let p = places[h][j];
           if p >= 0.0 {
-            acc += chunk_w[h][j] * v_slab[h][(p as i32) * HEAD_WIDTH + d];
+            acc += chunk_w[h * 1024 + j][0] * v_slab[h][(p as i32) * HEAD_WIDTH + d];
           }
         }
         for j in 0..MAX_LOCAL {
           if j < window_len {
             let p = places[h][16 * CHUNK + j];
             if p >= 0.0 {
-              acc += window_w[h][j] * v_slab[h][(p as i32) * HEAD_WIDTH + d];
+              acc += window_w[h * 575 + j][0] * v_slab[h][(p as i32) * HEAD_WIDTH + d];
             }
           }
         }
@@ -208,19 +208,19 @@ pub fn gk_logits_512(
   places: &Tensor<f32, [?, ?], Memory::HBM>
 ) -> void {
   spawn on(Topology::Device) {
-    for idx in 0..HEADS * GK_COLUMNS {
+    for idx in 0..12792 {
       let h = idx / GK_COLUMNS;
       let j = idx % GK_COLUMNS;
       let p = places[h][j];
       if p < 0.0 {
-        logits[h][j] = 0.0 - f32::infinity();
+        logits[idx][0] = 0.0 - f32::infinity();
       } else {
         let base = (p as i32) * HEAD_WIDTH;
         let mut acc = 0.0;
         for d in 0..HEAD_WIDTH {
           acc += q[h][d] * k_slab[h][base + d];
         }
-        logits[h][j] = acc * 0.125;
+        logits[idx][0] = acc * 0.125;
       }
     }
   }
@@ -242,8 +242,8 @@ pub fn gk_shift_512(
     for h in 0..HEADS {
       let mut shift = 0.0 - f32::infinity();
       for j in 0..GK_COLUMNS {
-        if logits[h][j] > shift {
-          shift = logits[h][j];
+        if logits[h * 1599 + j][0] > shift {
+          shift = logits[h * 1599 + j][0];
         }
       }
       for c in 0..16 {
@@ -259,7 +259,7 @@ pub fn gk_shift_512(
       }
       for j in 0..MAX_LOCAL {
         if j < window_len {
-          total += device_exp(logits[h][16 * CHUNK + j] - shift);
+          total += device_exp(logits[h * 1599 + 1024 + j][0] - shift);
         }
       }
       shift_out[h][1] = if total < 0.000000000001 { 0.000000000001 } else { total };
@@ -274,41 +274,65 @@ pub fn gk_shift_512(
 /// time in `device_exp` than in the dot products. This writes the exponential
 /// it sums, and scales it afterwards, so each is computed once. `gk_shift_512`
 /// has to have run first: `shift_out[h][1]` is the mass the weights divide by.
+/// The mass of every (head, chunk), one thread per chunk.
+pub fn gk_mass_512(
+  denom: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  logits: &Tensor<f32, [?, ?], Memory::HBM>,
+  shift_out: &Tensor<f32, [?, ?], Memory::HBM>,
+  window_len: i32
+) -> void {
+  spawn on(Topology::Device) {
+    for hc in 0..128 {
+      let h = hc / 16;
+      let c = hc % 16;
+      let shift = shift_out[h][0];
+      let mut mass = 0.0;
+      for t in 0..64 {
+        mass += device_exp(logits[h * 1599 + c * 64 + t][0] - shift);
+      }
+      denom[hc][0] = if mass < 0.000000000001 { 0.000000000001 } else { mass };
+    }
+  }
+}
+
+/// The chunk weights, one thread per element: the loop variable is the element.
 pub fn gk_weights_512(
   chunk_w: &mut Tensor<f32, [?, ?], Memory::HBM>,
-  window_w: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  denom: &Tensor<f32, [?, ?], Memory::HBM>,
   shift_out: &mut Tensor<f32, [?, ?], Memory::HBM>,
   logits: &Tensor<f32, [?, ?], Memory::HBM>,
   chunk_score: &Tensor<f32, [?, ?], Memory::HBM>,
   window_len: i32
 ) -> void {
   spawn on(Topology::Device) {
-    for hc in 0..HEADS * 16 {
+    for i in 0..8192 {
+      let hc = i / 64;
       let h = hc / 16;
       let c = hc % 16;
       let shift = shift_out[h][0];
       let whole = shift_out[h][1];
       let z = device_exp(chunk_score[h][c] - shift);
-      let mut mass = 0.0;
-      for t in 0..CHUNK {
-        let e = device_exp(logits[h][c * CHUNK + t] - shift);
-        chunk_w[h][c * CHUNK + t] = e;
-        mass += e;
-      }
-      let denom = if mass < 0.000000000001 { 0.000000000001 } else { mass };
-      for t in 0..CHUNK {
-        chunk_w[h][c * CHUNK + t] = chunk_w[h][c * CHUNK + t] / denom * (z / whole);
-      }
+      let e = device_exp(logits[h * 1599 + c * 64 + i % 64][0] - shift);
+      chunk_w[i][0] = e / denom[hc][0] * (z / whole);
     }
   }
+}
+
+/// The window weights, one thread per element.
+pub fn gk_window_512(
+  window_w: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  shift_out: &Tensor<f32, [?, ?], Memory::HBM>,
+  logits: &Tensor<f32, [?, ?], Memory::HBM>,
+  window_len: i32
+) -> void {
   spawn on(Topology::Device) {
-    for hj in 0..HEADS * MAX_LOCAL {
-      let h = hj / MAX_LOCAL;
-      let j = hj % MAX_LOCAL;
+    for hj in 0..4600 {
+      let h = hj / 575;
+      let j = hj % 575;
       if j < window_len {
-        window_w[h][j] = device_exp(logits[h][16 * CHUNK + j] - shift_out[h][0]) / shift_out[h][1];
+        window_w[hj][0] = device_exp(logits[h * 1599 + 1024 + j][0] - shift_out[h][0]) / shift_out[h][1];
       } else {
-        window_w[h][j] = 0.0;
+        window_w[hj][0] = 0.0;
       }
     }
   }
@@ -342,14 +366,14 @@ pub fn gk_attend_512(
       for j in 0..16 * CHUNK {
         let p = places[h][j];
         if p >= 0.0 {
-          acc += chunk_w[h][j] * v_slab[h][(p as i32) * HEAD_WIDTH + d];
+          acc += chunk_w[h * 1024 + j][0] * v_slab[h][(p as i32) * HEAD_WIDTH + d];
         }
       }
       for j in 0..MAX_LOCAL {
         if j < window_len {
           let p = places[h][16 * CHUNK + j];
           if p >= 0.0 {
-            acc += window_w[h][j] * v_slab[h][(p as i32) * HEAD_WIDTH + d];
+            acc += window_w[h * 575 + j][0] * v_slab[h][(p as i32) * HEAD_WIDTH + d];
           }
         }
       }

@@ -153,6 +153,7 @@ struct Model {
   places : *mut f32 in Memory::HBM,
   hlogits : *mut f32 in Memory::HBM,
   chunk_w : *mut f32 in Memory::HBM,
+  chunk_denom : *mut f32 in Memory::HBM,
   window_w : *mut f32 in Memory::HBM,
   hshift : *mut f32 in Memory::HBM,
   attended : *mut f32 in Memory::HBM,
@@ -426,6 +427,7 @@ fn hils_layer(
   places: &mut Tensor<f32, [?, ?], Memory::HBM>,
   hlogits: &mut Tensor<f32, [?, ?], Memory::HBM>,
   chunk_w: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  chunk_denom: &mut Tensor<f32, [?, ?], Memory::HBM>,
   window_w: &mut Tensor<f32, [?, ?], Memory::HBM>,
   hshift: &mut Tensor<f32, [?, ?], Memory::HBM>,
   attended: &mut Tensor<f32, [?, ?], Memory::HBM>,
@@ -493,8 +495,10 @@ fn hils_layer(
   gk_positions(places, sel_index, pos);
   gk_logits_512(hlogits, hq, k_slab, places);
   gk_shift_512(hshift, hlogits, sel_score, hils_window_length(pos));
-  gk_weights_512(chunk_w, window_w, hshift, hlogits, sel_score,
+  gk_mass_512(chunk_denom, hlogits, hshift, hils_window_length(pos));
+  gk_weights_512(chunk_w, chunk_denom, hshift, hlogits, sel_score,
   hils_window_length(pos));
+  gk_window_512(window_w, hshift, hlogits, hils_window_length(pos));
   gk_attend_512(&mut attended_flat, chunk_w, window_w, v_slab, places,
   hils_window_length(pos));
   matvec_512_512(out, &unsafe {
@@ -593,9 +597,10 @@ pub fn forward_token(
   let mut sel_score = unsafe { tensor_view_2d(m.sel_score, HEADS, 16) };
   let mut sel_index = unsafe { tensor_view_2d(m.sel_index, HEADS, 16) };
   let mut places = unsafe { tensor_view_2d(m.places, HEADS, COLUMNS) };
-  let mut hlogits = unsafe { tensor_view_2d(m.hlogits, HEADS, COLUMNS) };
-  let mut chunk_w = unsafe { tensor_view_2d(m.chunk_w, HEADS, 16 * CHUNK) };
-  let mut window_w = unsafe { tensor_view_2d(m.window_w, HEADS, MAX_LOCAL) };
+  let mut hlogits = unsafe { tensor_view_2d(m.hlogits, HEADS * COLUMNS, 1) };
+  let mut chunk_w = unsafe { tensor_view_2d(m.chunk_w, HEADS * 16 * CHUNK, 1) };
+  let mut chunk_denom = unsafe { tensor_view_2d(m.chunk_denom, HEADS * 16, 1) };
+  let mut window_w = unsafe { tensor_view_2d(m.window_w, HEADS * MAX_LOCAL, 1) };
   let mut hshift = unsafe { tensor_view_2d(m.hshift, HEADS, 2) };
   let mut attended = unsafe { tensor_view_2d(m.attended, HEADS, HEAD_WIDTH) };
   let cos_t = unsafe { tensor_view_2d(m.cos_t, MAX_SEQ, 25) };
@@ -683,7 +688,7 @@ pub fn forward_token(
   hils_layer(w, 3, pos, &mut h_row, &mut k3, &mut v3, &mut ks3, &mut bs3, &cos_t,
   &sin_t, &mut q_head, &mut k_head, &mut hv, &mut hq, &mut hk, &mut q_cal,
   &mut cal_inner, &mut probs, &mut scores, &mut sel_score, &mut sel_index,
-  &mut places, &mut hlogits, &mut chunk_w, &mut window_w,
+  &mut places, &mut hlogits, &mut chunk_w, &mut chunk_denom, &mut window_w,
   &mut hshift, &mut attended, &mut attn_out);
   store_row_512(&mut trace_a, &attn_out, 3);
   add_inplace_512(&mut x, &attn_out);
@@ -704,7 +709,7 @@ pub fn forward_token(
   hils_layer(w, 4, pos, &mut h_row, &mut k4, &mut v4, &mut ks4, &mut bs4, &cos_t,
   &sin_t, &mut q_head, &mut k_head, &mut hv, &mut hq, &mut hk, &mut q_cal,
   &mut cal_inner, &mut probs, &mut scores, &mut sel_score, &mut sel_index,
-  &mut places, &mut hlogits, &mut chunk_w, &mut window_w,
+  &mut places, &mut hlogits, &mut chunk_w, &mut chunk_denom, &mut window_w,
   &mut hshift, &mut attended, &mut attn_out);
   store_row_512(&mut trace_a, &attn_out, 4);
   add_inplace_512(&mut x, &attn_out);
@@ -821,7 +826,7 @@ pub fn forward_token(
   hils_layer(w, 10, pos, &mut h_row, &mut k10, &mut v10, &mut ks10, &mut bs10, &cos_t,
   &sin_t, &mut q_head, &mut k_head, &mut hv, &mut hq, &mut hk, &mut q_cal,
   &mut cal_inner, &mut probs, &mut scores, &mut sel_score, &mut sel_index,
-  &mut places, &mut hlogits, &mut chunk_w, &mut window_w,
+  &mut places, &mut hlogits, &mut chunk_w, &mut chunk_denom, &mut window_w,
   &mut hshift, &mut attended, &mut attn_out);
   store_row_512(&mut trace_a, &attn_out, 10);
   add_inplace_512(&mut x, &attn_out);
@@ -841,7 +846,7 @@ pub fn forward_token(
   hils_layer(w, 11, pos, &mut h_row, &mut k11, &mut v11, &mut ks11, &mut bs11, &cos_t,
   &sin_t, &mut q_head, &mut k_head, &mut hv, &mut hq, &mut hk, &mut q_cal,
   &mut cal_inner, &mut probs, &mut scores, &mut sel_score, &mut sel_index,
-  &mut places, &mut hlogits, &mut chunk_w, &mut window_w,
+  &mut places, &mut hlogits, &mut chunk_w, &mut chunk_denom, &mut window_w,
   &mut hshift, &mut attended, &mut attn_out);
   store_row_512(&mut trace_a, &attn_out, 11);
   add_inplace_512(&mut x, &attn_out);
@@ -945,6 +950,7 @@ pub fn model_new() -> Model {
     places: zeros(HEADS * COLUMNS),
     hlogits: zeros(HEADS * COLUMNS),
     chunk_w: zeros(HEADS * 16 * CHUNK),
+    chunk_denom: zeros(HEADS * 16),
     window_w: zeros(HEADS * MAX_LOCAL),
     hshift: zeros(HEADS * 2),
     attended: zeros(HEADS * HEAD_WIDTH),
