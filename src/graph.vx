@@ -470,8 +470,9 @@ fn hils_layer(
   // These four steps read the cache at the gathered positions instead of
   // copying them out first, so there is no gather (spec section 4.6).
   gk_positions(places, sel_index, pos);
-  gk_logits(hlogits, hq, k_slab, places);
-  gk_weights(chunk_w, window_w, hshift, hlogits, sel_score,
+  gk_logits_512(hlogits, hq, k_slab, places);
+  gk_shift_512(hshift, hlogits, sel_score, hils_window_length(pos));
+  gk_weights_512(chunk_w, window_w, hshift, hlogits, sel_score,
   hils_window_length(pos));
   gk_attend_512(&mut attended_flat, chunk_w, window_w, v_slab, places,
   hils_window_length(pos));
@@ -496,7 +497,7 @@ fn feed_forward(
   matvec_2048_512(ffn_in, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "ffn.up.weight"), FFN_WIDTH, D)
   }, h);
-  silu_inplace(ffn_in, FFN_WIDTH);
+  silu_inplace_2048(ffn_in);
   matvec_512_2048(ffn_out, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "ffn.down.weight"), D, FFN_WIDTH)
   }, ffn_in);
@@ -574,7 +575,7 @@ pub fn forward_token(
   let mut hlogits = unsafe { tensor_view_2d(m.hlogits, HEADS, COLUMNS) };
   let mut chunk_w = unsafe { tensor_view_2d(m.chunk_w, HEADS, 16 * CHUNK) };
   let mut window_w = unsafe { tensor_view_2d(m.window_w, HEADS, MAX_LOCAL) };
-  let mut hshift = unsafe { tensor_view_2d(m.hshift, HEADS, 1) };
+  let mut hshift = unsafe { tensor_view_2d(m.hshift, HEADS, 2) };
   let mut attended = unsafe { tensor_view_2d(m.attended, HEADS, HEAD_WIDTH) };
   let cos_t = unsafe { tensor_view_2d(m.cos_t, MAX_SEQ, 25) };
   let sin_t = unsafe { tensor_view_2d(m.sin_t, MAX_SEQ, 25) };
@@ -924,7 +925,7 @@ pub fn model_new() -> Model {
     hlogits: zeros(HEADS * COLUMNS),
     chunk_w: zeros(HEADS * 16 * CHUNK),
     window_w: zeros(HEADS * MAX_LOCAL),
-    hshift: zeros(HEADS),
+    hshift: zeros(HEADS * 2),
     attended: zeros(HEADS * HEAD_WIDTH),
     cos_t: zeros(MAX_SEQ * 25),
     sin_t: zeros(MAX_SEQ * 25),

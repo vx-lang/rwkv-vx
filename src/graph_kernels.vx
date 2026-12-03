@@ -194,6 +194,126 @@ pub fn gk_attend(
   }
 }
 
+
+/// `gk_logits` with one thread per (head, slot) pair.
+///
+/// The work is the same dot products in the same order, so a value is the
+/// same as the 2-D form computes. One flat loop over `HEADS * GK_COLUMNS` is
+/// what lets the compiler spread it: this kernel was 12.8 thousand serial
+/// dots on one thread, and the slot's cache read is what every lane waits on.
+pub fn gk_logits_512(
+  logits: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  q: &Tensor<f32, [?, ?], Memory::HBM>,
+  k_slab: &Tensor<f32, [?, ?], Memory::HBM>,
+  places: &Tensor<f32, [?, ?], Memory::HBM>
+) -> void {
+  spawn on(Topology::Device) {
+    for idx in 0..HEADS * GK_COLUMNS {
+      let h = idx / GK_COLUMNS;
+      let j = idx % GK_COLUMNS;
+      let p = places[h][j];
+      if p < 0.0 {
+        logits[h][j] = 0.0 - f32::infinity();
+      } else {
+        let base = (p as i32) * HEAD_WIDTH;
+        let mut acc = 0.0;
+        for d in 0..HEAD_WIDTH {
+          acc += q[h][d] * k_slab[h][base + d];
+        }
+        logits[h][j] = acc * 0.125;
+      }
+    }
+  }
+}
+
+/// The shift and the total mass of every head, one thread per head.
+///
+/// Both are reductions over the whole slot set: the maximum a softmax subtracts
+/// and the sum its weights divide by. The weights themselves need both, and
+/// computing them once here is what lets that kernel give each thread its own
+/// chunk.
+pub fn gk_shift_512(
+  shift_out: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  logits: &Tensor<f32, [?, ?], Memory::HBM>,
+  chunk_score: &Tensor<f32, [?, ?], Memory::HBM>,
+  window_len: i32
+) -> void {
+  spawn on(Topology::Device) {
+    for h in 0..HEADS {
+      let mut shift = 0.0 - f32::infinity();
+      for j in 0..GK_COLUMNS {
+        if logits[h][j] > shift {
+          shift = logits[h][j];
+        }
+      }
+      for c in 0..16 {
+        if chunk_score[h][c] > shift {
+          shift = chunk_score[h][c];
+        }
+      }
+      shift_out[h][0] = shift;
+
+      let mut total = 0.0;
+      for c in 0..16 {
+        total += device_exp(chunk_score[h][c] - shift);
+      }
+      for j in 0..MAX_LOCAL {
+        if j < window_len {
+          total += device_exp(logits[h][16 * CHUNK + j] - shift);
+        }
+      }
+      shift_out[h][1] = if total < 0.000000000001 { 0.000000000001 } else { total };
+    }
+  }
+}
+
+/// The weights, one thread per (head, chunk) and one per (head, window slot).
+///
+/// The 2-D form computes each exponential of a chunk twice -- once to sum the
+/// chunk's mass and once to write the weight -- and the whole model spent more
+/// time in `device_exp` than in the dot products. This writes the exponential
+/// it sums, and scales it afterwards, so each is computed once. `gk_shift_512`
+/// has to have run first: `shift_out[h][1]` is the mass the weights divide by.
+pub fn gk_weights_512(
+  chunk_w: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  window_w: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  shift_out: &mut Tensor<f32, [?, ?], Memory::HBM>,
+  logits: &Tensor<f32, [?, ?], Memory::HBM>,
+  chunk_score: &Tensor<f32, [?, ?], Memory::HBM>,
+  window_len: i32
+) -> void {
+  spawn on(Topology::Device) {
+    for hc in 0..HEADS * 16 {
+      let h = hc / 16;
+      let c = hc % 16;
+      let shift = shift_out[h][0];
+      let whole = shift_out[h][1];
+      let z = device_exp(chunk_score[h][c] - shift);
+      let mut mass = 0.0;
+      for t in 0..CHUNK {
+        let e = device_exp(logits[h][c * CHUNK + t] - shift);
+        chunk_w[h][c * CHUNK + t] = e;
+        mass += e;
+      }
+      let denom = if mass < 0.000000000001 { 0.000000000001 } else { mass };
+      for t in 0..CHUNK {
+        chunk_w[h][c * CHUNK + t] = chunk_w[h][c * CHUNK + t] / denom * (z / whole);
+      }
+    }
+  }
+  spawn on(Topology::Device) {
+    for hj in 0..HEADS * MAX_LOCAL {
+      let h = hj / MAX_LOCAL;
+      let j = hj % MAX_LOCAL;
+      if j < window_len {
+        window_w[h][j] = device_exp(logits[h][16 * CHUNK + j] - shift_out[h][0]) / shift_out[h][1];
+      } else {
+        window_w[h][j] = 0.0;
+      }
+    }
+  }
+}
+
 /// `gk_attend` with one thread per (head, channel) pair.
 ///
 /// `attended` is a `[D, 1]` view, so element `hd` is `attended[hd][0]`; `hd` is

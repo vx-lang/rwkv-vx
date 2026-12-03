@@ -16,30 +16,24 @@
 // is `[n, 1]`, a head block is `[heads, width]`, and a flat run of token heads
 // is `[heads, tokens*width]`.
 //
-// `f32::exp` and `f32::tanh` cannot be used here. They call libm, whose
-// constant tables become a `memref.global` in the device module, and the
-// SPIR-V argument flattening refuses one: the kernel silently falls back to
-// the host. The `math` dialect's `exp` and `tanh` lower to the device's own
-// extension instructions instead, so they are the ones used below.
+// The math methods of `f32` are what these call. Vx rewrites a call to a libm
+// method into the device's own builtin before the image is written, so the
+// constant tables libm would read never reach the module. The `math` dialect
+// spelling this used to write -- an `mlir!` block with `math.exp` -- compiles
+// too, but it stays a library call on the card: measured on an Arc A770,
+// `math.exp` costs 395 ns a value and `f32::exp` 3 ns.
 import std::io;
 import core::num;
 import rwkv_vx::shapes;
 
-/// `e^x` on the card. See the note at the top of this file for why this is not
-/// `f32::exp`.
+/// `e^x` on the card, as the device's own exponential.
 pub fn device_exp(x: f32) on Topology::Device -> f32 {
-  return mlir!( inputs : (%a = x : f32), returns : f32, dialects : ["math"]) {
-    %r = math.exp %a : f32
-    macro.yield %r : f32
-  };
+  return x.exp();
 }
 
 /// `tanh(x)` on the card.
 fn device_tanh(x: f32) on Topology::Device -> f32 {
-  return mlir!( inputs : (%a = x : f32), returns : f32, dialects : ["math"]) {
-    %r = math.tanh %a : f32
-    macro.yield %r : f32
-  };
+  return x.tanh();
 }
 
 /// `1 / (1 + e^-x)` on the card.
@@ -47,29 +41,18 @@ fn device_sigmoid(x: f32) on Topology::Device -> f32 {
   return 1.0 / (1.0 + device_exp(0.0 - x));
 }
 
-/// `cos(x)`, `sin(x)` and `ln(x)` on the card, for the same reason as
-/// `device_exp`: `f32::cos` and friends call libm, whose constant tables are a
-/// `memref.global` the device module cannot take.
+/// `cos(x)`, `sin(x)` and `ln(x)` on the card, as the device's own builtins.
 pub fn device_cos(x: f32) on Topology::Device -> f32 {
-  return mlir!( inputs : (%a = x : f32), returns : f32, dialects : ["math"]) {
-    %r = math.cos %a : f32
-    macro.yield %r : f32
-  };
+  return x.cos();
 }
 
 pub fn device_sin(x: f32) on Topology::Device -> f32 {
-  return mlir!( inputs : (%a = x : f32), returns : f32, dialects : ["math"]) {
-    %r = math.sin %a : f32
-    macro.yield %r : f32
-  };
+  return x.sin();
 }
 
 /// `ln(x)`. Used by the chunk summary's entropy, `-sum p ln(p + 1e-12)`.
 pub fn device_log(x: f32) on Topology::Device -> f32 {
-  return mlir!( inputs : (%a = x : f32), returns : f32, dialects : ["math"]) {
-    %r = math.log %a : f32
-    macro.yield %r : f32
-  };
+  return x.ln();
 }
 
 /// `x[i][0] = value`, on the card.
@@ -141,6 +124,21 @@ pub fn tanh_inplace(x: &mut Tensor<f32, [?, ?], Memory::HBM>, n: i32) -> void {
 pub fn silu_inplace(x: &mut Tensor<f32, [?, ?], Memory::HBM>, n: i32) -> void {
   spawn on(Topology::Device) {
     for i in 0..n {
+      let v = x[i][0];
+      x[i][0] = v * device_sigmoid(v);
+    }
+  }
+}
+
+
+/// `silu_inplace` with the feed-forward width written in.
+///
+/// The bound is a constant here, and that is the whole difference: with `n` a
+/// parameter the loop stays on one thread. The model's feed-forward is the same
+/// width at every layer, so the constant costs nothing.
+pub fn silu_inplace_2048(x: &mut Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..2048 {
       let v = x[i][0];
       x[i][0] = v * device_sigmoid(v);
     }
