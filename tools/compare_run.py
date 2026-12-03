@@ -36,7 +36,10 @@ def main() -> None:
         if not mine_path.exists():
             print("%-24s not run" % case)
             continue
-        ref = np.load(run["logits_file"])
+        # The report records where it wrote the logits on the machine that ran
+        # the reference. Those files were copied beside the report, so read
+        # them by name rather than by that path.
+        ref = np.load(ORACLE / Path(run["logits_file"]).name)
         raw = np.fromfile(mine_path, dtype=np.float32)
         if raw.size % 4096:
             print("%-24s %d floats is not whole rows" % (case, raw.size))
