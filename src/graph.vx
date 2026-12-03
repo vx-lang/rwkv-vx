@@ -184,6 +184,11 @@ fn zeros(n: i32) -> *mut f32 in Memory::HBM {
 ///
 /// The variance is the biased one (`mean(x^2) - mean(x)^2`, here summed in two
 /// passes), which is LayerNorm's default and the reference's.
+///
+/// One subgroup of 32 lanes does the row together: lane `l` adds the elements
+/// `l`, `l + 32`, `l + 64`, ... of each pass into `part[l]`, and `lanes::sum`
+/// combines the 32 partial sums. A row has 512 values here, so each lane adds
+/// 16 of them, instead of one thread walking all 512.
 fn layer_norm(
   out: &mut Tensor<f32, [?, ?], Memory::HBM>,
   src: &Tensor<f32, [?, ?], Memory::HBM>,
@@ -192,20 +197,36 @@ fn layer_norm(
   n: i32
 ) -> void {
   spawn on(Topology::Device) {
-    let mut mean = 0.0;
-    for i in 0..n {
-      mean += src[i][0];
-    }
-    mean = mean / (n as f32);
-    let mut variance = 0.0;
-    for i in 0..n {
-      let d = src[i][0] - mean;
-      variance += d * d;
-    }
-    variance = variance / (n as f32);
-    let inv = 1.0 / (variance + 0.00001).sqrt();
-    for i in 0..n {
-      out[i][0] = (src[i][0] - mean) * inv * weight[i][0] + bias[i][0];
+    for b in 0..1 across blocks {
+      let mut part = unsafe { Tensor<f32, [1, 32], Memory::SMEM>::uninit() };
+      for w in 0..1 across subgroups {
+        for l in 0..32 across lanes {
+          let mut s = 0.0;
+          for k in 0..(n / 32) {
+            s += src[l + k * 32][0];
+          }
+          part[w][l] = s;
+        }
+        let total = lanes::sum(&part[w], 32);
+        let mean = total / (n as f32);
+        for l in 0..32 across lanes {
+          let mut s = 0.0;
+          for k in 0..(n / 32) {
+            let d = src[l + k * 32][0] - mean;
+            s += d * d;
+          }
+          part[w][l] = s;
+        }
+        let sq = lanes::sum(&part[w], 32);
+        let variance = sq / (n as f32);
+        let inv = 1.0 / (variance + 0.00001).sqrt();
+        for l in 0..32 across lanes {
+          for k in 0..(n / 32) {
+            let i = l + k * 32;
+            out[i][0] = (src[i][0] - mean) * inv * weight[i][0] + bias[i][0];
+          }
+        }
+      }
     }
   }
 }
